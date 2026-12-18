@@ -12,6 +12,7 @@ from src.commands.poster_batch.schema import (
     build_task,
     build_tasks,
 )
+from src.commands.poster_batch.sqs import SqsTaskQueue
 from src.commands.poster_batch.store import S3Store, Store, get_s3_client
 from src.commands.poster_batch.tasks import (
     TASK_ROUTERS,
@@ -29,6 +30,7 @@ __all__ = [
     "POSTER_RESULTS_PROBLEM",
     "Queue",
     "RedisTaskQueue",
+    "SqsTaskQueue",
     "S3Store",
     "Store",
     "TASK_ROUTERS",

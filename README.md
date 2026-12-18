@@ -195,36 +195,48 @@ embed timing은 plot에는 넣지 않지만 JSON의 `timings` 섹션에는 보�
 
 ---
 
-### `poster-batch` – AWS Batch 기반 poster result 분산 처리
+### `poster-batch` – Redis 또는 Amazon SQS로 실험 분산 실행
 
-`poster-batch`는 poster result 계산을 그래프 trial과 알고리즘 단위로 나누어 Redis queue에 넣고,
-AWS Batch worker가 task를 처리해 S3에 JSON chunk로 저장합니다. 마지막으로 S3 chunk를 모아
-기존 poster visualization 파일(`poster_results.json`, `apsp_reduction.png`, `flow_stability.png`,
-`scalability.png`, `spent_time.png`)을 생성합니다.
+작업 생성기는 그래프 반복 회차와 알고리즘별로 작업을 등록합니다. 워커는 결과를 S3에 JSON으로 저장하고, `collect`는 결과를 모아 그래프를 생성합니다.
 
-Queue와 Store는 추상화되어 있습니다. Task maker는 `Queue.enqueue()`으로 task를 넣고,
-worker는 `Queue.subscribe()`로 polling하며 task handler를 호출합니다. 결과 저장은 `Store.put_json()`과
-`Store.iter_json()`을 통해 처리하므로, 현재 구현인 Redis/S3 외 다른 queue/store로 바꾸기 쉽습니다.
-Batch 구현은 `src/commands/poster_batch/` 패키지에 기능별로 나뉘어 있습니다:
-`schema.py`는 task schema, `queue.py`는 queue 구현, `store.py`는 저장소 구현, `tasks.py`는 task routing,
-`collect.py`는 결과 수집, `cli.py`는 CLI adapter만 담당합니다.
+| 환경 변수 | 용도 |
+| --- | --- |
+| `POSTER_QUEUE_BACKEND` | `redis`(기본값) 또는 `sqs`. 생성기와 워커에 같은 값 설정 |
+| `POSTER_REDIS_URL` | Redis 주소. 기본값 `redis://localhost:6379/0` |
+| `POSTER_BATCH_QUEUE` | Redis 목록 이름. 기본값 `poster-results` |
+| `POSTER_SQS_QUEUE_URL` | Amazon SQS 표준 큐 URL. FIFO 미지원 |
+| `POSTER_S3_BUCKET` | 워커와 수집기가 사용하는 S3 버킷 |
+| `POSTER_S3_PREFIX` | 결과 경로 접두사. 기본값 `poster-batch` |
+| `AWS_DEFAULT_REGION` | AWS SDK 리전. SQS 클라이언트는 `AWS_REGION` 지정 시 우선 사용 |
 
-각 Redis task에는 `problem: "poster-results"` tag가 포함됩니다. Worker는 이 값을 보고 poster result
-handler로 라우팅하므로, 이후 다른 문제 유형을 같은 queue/worker 구조에 추가할 수 있습니다.
+#### Amazon SQS
 
-필수/선택 환경 변수:
-
-| 변수 | 설명 |
-|---|---|
-| `POSTER_REDIS_URL` | Redis 연결 URL. 기본값 `redis://localhost:6379/0` |
-| `POSTER_BATCH_QUEUE` | Redis queue 이름. 기본값 `poster-results` |
-| `POSTER_S3_BUCKET` | 결과 chunk를 저장할 S3 bucket |
-| `POSTER_S3_PREFIX` | 결과 chunk prefix. 기본값 `poster-batch` |
-| `AWS_REGION` / `AWS_DEFAULT_REGION` | AWS SDK region 설정 |
-
-Task 생성:
+기존 표준 큐와 S3 버킷을 사용합니다. 생성기에는 `sqs:SendMessage`, 워커에는 `sqs:ReceiveMessage`, `sqs:ChangeMessageVisibility`, `sqs:DeleteMessage`와 결과 경로의 `s3:PutObject` 권한이 필요합니다.
 
 ```bash
+export POSTER_QUEUE_BACKEND=sqs
+export AWS_DEFAULT_REGION=ap-northeast-2
+export POSTER_SQS_QUEUE_URL=https://sqs.ap-northeast-2.amazonaws.com/123456789012/poster
+export POSTER_S3_BUCKET=my-poster-results
+
+python main.py poster-batch enqueue --sizes 100 --num-graphs 1 --algorithms raw_sa --seed 42
+python main.py poster-batch worker --max-tasks 1
+```
+
+- **옵션** — 두 명령에서 `--queue-backend sqs --sqs-queue-url URL`로 환경 변수 재정의 가능
+- **완료** — S3 저장 후 메시지 삭제. 중복 수신 시 같은 작업의 S3 키에 다시 저장
+- **실패** — 처리 오류 시 워커가 실패로 종료되고 메시지는 가시성 제한 시간 후 다시 수신 가능. 워커 재시작과 재시도 한도는 실행 환경과 SQS의 DLQ 정책에서 설정
+- **장시간 작업** — 가시성 제한 시간은 300초, 실행 중 100초마다 연장. [SQS의 수신당 12시간 제한](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/best-practices-processing-messages-timely-manner.html)을 넘는 실험은 작업 단위를 줄여 실행
+- **폴링** — `--block-timeout`은 빈 큐에서 대기할 초 단위 시간. 기본 5초, 0은 계속 대기
+
+#### Redis
+
+`--queue`로 목록 이름을, `--max-attempts`로 최초 실행을 포함한 시도 횟수(기본 3회)를 지정합니다.
+
+작업 등록
+
+```bash
+export POSTER_QUEUE_BACKEND=redis
 python main.py poster-batch enqueue \
     --sizes 100 200 300 400 500 \
     --num-graphs 5 \
@@ -263,7 +275,7 @@ docker build -f Dockerfile.worker -t approach-analysis-poster-worker .
 docker run --rm \
     -e POSTER_REDIS_URL="$POSTER_REDIS_URL" \
     -e POSTER_S3_BUCKET="$POSTER_S3_BUCKET" \
-    -e AWS_REGION="$AWS_REGION" \
+    -e AWS_DEFAULT_REGION="$AWS_DEFAULT_REGION" \
     approach-analysis-poster-worker \
     --queue poster-results \
     --max-tasks 1
@@ -291,7 +303,7 @@ S3 chunk key 구조:
 
 각 task는 `raw_sa`, `global`, `mr2s`, `random`, `robbin_mr2s`, `iterated_local_search_mr2s`, `poster`, `embedding_aware`, `degeneracy_pruning` 중 하나의 알고리즘을 계산합니다.
 Enqueue 시 `--algorithms`로 계산할 알고리즘 subset을 지정할 수 있으며, collect 시에도 동일한 `--algorithms`를 지정해야 합니다.
-Worker 실패 시 task의 `max_attempts`까지 Redis queue에 다시 들어가며, 상태는
+Redis 사용 시 처리에 실패한 작업은 `max_attempts` 한도까지 다시 등록하고 상태는
 `{queue}:status` Redis hash에 기록됩니다. `collect` 단계에서 누락된 chunk가 있으면
 `missing_tasks.json`을 쓰고 기본적으로 실패합니다. 부분 결과로 plot을 만들려면 `--allow-missing`을 사용합니다.
 
