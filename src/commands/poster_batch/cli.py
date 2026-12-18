@@ -1,4 +1,4 @@
-"""``poster-batch`` CLI for Redis/AWS Batch/S3 poster-result computation."""
+"""``poster-batch`` CLI for Redis or SQS and S3 poster-result computation."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from src.commands.poster_batch.schema import (
     build_task,
     build_tasks,
 )
+from src.commands.poster_batch.sqs import SqsTaskQueue, get_sqs_client
 from src.commands.poster_batch.store import (
     S3Store,
     Store,
@@ -37,26 +38,49 @@ from src.commands.poster_batch.tasks import (
 )
 
 
+def _queue_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--queue-backend", choices=("redis", "sqs"),
+        default=os.getenv("POSTER_QUEUE_BACKEND", "redis"),
+    )
+    parser.add_argument("--redis-url")
+    parser.add_argument("--queue", default=os.getenv("POSTER_BATCH_QUEUE", DEFAULT_QUEUE),
+                        help="Redis list name")
+    parser.add_argument("--sqs-queue-url", default=os.getenv("POSTER_SQS_QUEUE_URL"),
+                        help="Amazon SQS standard queue URL")
+
+
+def _make_queue(args: argparse.Namespace) -> Queue:
+    if args.queue_backend == "redis":
+        return RedisTaskQueue(get_redis_client(args.redis_url), args.queue)
+    if args.queue_backend != "sqs":
+        raise ValueError("POSTER_QUEUE_BACKEND must be redis or sqs")
+    url = args.sqs_queue_url
+    if not url or url.rstrip("/").endswith(".fifo"):
+        raise ValueError("Set --sqs-queue-url or POSTER_SQS_QUEUE_URL to a standard queue URL")
+    if getattr(args, "max_attempts", None) is not None:
+        raise ValueError("Use the SQS redrive policy instead of --max-attempts")
+    return SqsTaskQueue(get_sqs_client(), url)
+
+
 def _dispatch_enqueue(args: argparse.Namespace) -> None:
-    redis_client = get_redis_client(args.redis_url)
-    queue = RedisTaskQueue(redis_client, args.queue)
+    queue = _make_queue(args)
     tasks = build_tasks(
         args.sizes,
         args.num_graphs,
         args.seed,
         args.algorithms,
         args.s3_prefix,
-        args.max_attempts,
+        args.max_attempts if args.max_attempts is not None else 3,
     )
     count = enqueue_tasks(queue, tasks)
-    print(f"Queued {count} poster batch task(s) into {args.queue}.")
+    print(f"Queued {count} poster batch task(s) via {args.queue_backend}.")
 
 
 def _dispatch_worker(args: argparse.Namespace) -> None:
-    redis_client = get_redis_client(args.redis_url)
+    queue = _make_queue(args)
     s3_client = get_s3_client()
     bucket = args.s3_bucket or os.environ["POSTER_S3_BUCKET"]
-    queue = RedisTaskQueue(redis_client, args.queue)
     store = S3Store(s3_client, bucket)
     processed = run_worker(
         queue,
@@ -84,23 +108,21 @@ def _dispatch_collect(args: argparse.Namespace) -> None:
 
 
 def register_parser(subparsers: argparse._SubParsersAction) -> None:
-    p = subparsers.add_parser("poster-batch", help="Run poster results via Redis, AWS Batch, and S3.")
+    p = subparsers.add_parser("poster-batch", help="Run poster results with Redis or SQS and S3.")
     mode = p.add_subparsers(dest="mode", required=True)
 
-    enqueue = mode.add_parser("enqueue", help="Create poster tasks in Redis.")
+    enqueue = mode.add_parser("enqueue", help="Create poster tasks in Redis or SQS.")
     enqueue.add_argument("--sizes", type=int, nargs="+", default=[100, 200, 300, 400, 500])
     enqueue.add_argument("--num-graphs", type=int, default=5)
     enqueue.add_argument("--seed", type=int, default=42)
     enqueue.add_argument("--algorithms", choices=POSTER_BATCH_ALGORITHMS, nargs="+", default=list(POSTER_BATCH_ALGORITHMS))
-    enqueue.add_argument("--redis-url", type=str, default=None)
-    enqueue.add_argument("--queue", type=str, default=os.environ.get("POSTER_BATCH_QUEUE", DEFAULT_QUEUE))
+    _queue_options(enqueue)
     enqueue.add_argument("--s3-prefix", type=str, default=os.environ.get("POSTER_S3_PREFIX", "poster-batch"))
-    enqueue.add_argument("--max-attempts", type=int, default=3)
+    enqueue.add_argument("--max-attempts", type=int, help="Redis attempts (default 3)")
     enqueue.set_defaults(func=_dispatch_enqueue)
 
     worker = mode.add_parser("worker", help="Run one AWS Batch worker process.")
-    worker.add_argument("--redis-url", type=str, default=None)
-    worker.add_argument("--queue", type=str, default=os.environ.get("POSTER_BATCH_QUEUE", DEFAULT_QUEUE))
+    _queue_options(worker)
     worker.add_argument("--s3-bucket", type=str, default=os.environ.get("POSTER_S3_BUCKET"))
     worker.add_argument("--max-tasks", type=int, default=None)
     worker.add_argument("--block-timeout", type=int, default=DEFAULT_VISIBILITY_TIMEOUT)
